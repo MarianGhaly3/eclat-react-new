@@ -1,11 +1,16 @@
 // Global-TryOnStudio: the full-screen live try-on.
-// This is a UI shell: it shows the camera (or a demo model) and "stickers" of the chosen pieces.
-// Real face tracking can be plugged in later where the <video> is.
-import { useEffect, useRef, useState } from 'react'
+// The camera (or a demo photo) is shown here. On top of it <TryOnLayer> tracks the face and draws
+// the GLB pieces (glasses, earrings, necklaces) and the makeup. A piece without a GLB file,
+// or a GLB that fails to load, falls back to the small "sticker" so the studio never breaks.
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useProducts } from '../context/ProductsContext'
 import { useStore } from '../context/StoreContext'
 import { useUI } from '../context/UIContext'
 import { asset, money } from '../utils/format'
+import { MAKEUP_TYPES } from '../tryon/config'
+
+// three.js + MediaPipe are big: download them only when the studio is opened
+const TryOnLayer = lazy(() => import('../tryon/TryOnLayer'))
 
 const SLOT_LABEL = { glasses: 'Eyewear', earrings: 'Earrings', necklace: 'Necklace', lips: 'Lips', blush: 'Cheeks', eyes: 'Eyes' }
 const CATEGORY_TABS = [
@@ -22,10 +27,15 @@ export default function TryOnStudio() {
   const [mode, setMode] = useState('demo')             // 'live' camera or 'demo' model
   const [status, setStatus] = useState(null)           // { spinner, text } shown over the picture
   const [snapshot, setSnapshot] = useState(null)       // small preview after taking a photo
+  const [faceSeen, setFaceSeen] = useState(false)      // is a face found right now?
+  const [trackerFailed, setTrackerFailed] = useState(false)  // MediaPipe / WebGL could not start -> stickers only
+  const [failedModels, setFailedModels] = useState(() => new Set()) // pieces whose GLB did not load
+  const tune = new URLSearchParams(window.location.search).has('tune') // ?tune=1 shows the fitting sliders
 
   const videoRef = useRef(null)
   const demoRef = useRef(null)
   const streamRef = useRef(null)
+  const layerRef = useRef(null)                        // <TryOnLayer> -> layerRef.current.capture()
   const session = useRef(0)                            // lets us ignore a camera request that is out of date
 
   /* ---- camera ---- */
@@ -75,6 +85,8 @@ export default function TryOnStudio() {
     const start = {}
     ids.map(getProduct).filter((p) => p?.tryOn).forEach((p) => { start[p.tryOn.type] = p.id })
     setSelected(start)
+    setTrackerFailed(false)
+    setFailedModels(new Set())
     setCategory(tab || (ids.length === 1 ? getProduct(ids[0]).category : 'all'))
 
     document.documentElement.style.overflow = 'hidden'
@@ -91,6 +103,16 @@ export default function TryOnStudio() {
   const tryOnProducts = products.filter((p) => p.tryOn)
   const visibleProducts = tryOnProducts.filter((p) => category === 'all' || p.category === category)
   const worn = Object.values(selected).map(getProduct)
+
+  // How each worn piece is shown: GLB in 3D, makeup on the face, or the old sticker as a fallback
+  const models = trackerFailed ? [] : worn.filter((p) => p.tryOn.model && !failedModels.has(p.id))
+  const makeup = trackerFailed ? [] : worn.filter((p) => MAKEUP_TYPES.includes(p.tryOn.type))
+  const stickers = worn.filter((p) => !models.includes(p) && !makeup.includes(p))
+  const source = mode === 'live'
+    ? { kind: 'video', element: videoRef.current }
+    : { kind: 'image', element: demoRef.current }
+  const showLayer = studio.open && !status?.spinner && !trackerFailed
+  const needFace = showLayer && !faceSeen && models.length + makeup.length > 0
 
   const togglePiece = (product) => {
     const slot = product.tryOn.type
@@ -116,27 +138,33 @@ export default function TryOnStudio() {
   }
 
   /* ---- take a photo ---- */
+  const finishPhoto = (photo) => {
+    addCapturedLook(photo)
+    setSnapshot(photo)
+    setTimeout(() => setSnapshot(null), 2600)
+    showToast('Look captured — find it in My Looks')
+  }
+
   const takePhoto = () => {
-    const canvas = document.createElement('canvas')
-    canvas.width = 600
-    canvas.height = 800
-    const context = canvas.getContext('2d')
-    const source = mode === 'live' ? videoRef.current : demoRef.current
     try {
-      // crop the picture to 3:4, like the screen
-      const sw = source.videoWidth || source.naturalWidth
-      const sh = source.videoHeight || source.naturalHeight
+      // 1. normal way: picture + makeup + 3D pieces, already cropped and mirrored by the layer
+      const layered = layerRef.current?.capture()
+      if (layered) return finishPhoto(layered)
+
+      // 2. fallback: only the picture (no tracking running)
+      const canvas = document.createElement('canvas')
+      canvas.width = 600
+      canvas.height = 800
+      const context = canvas.getContext('2d')
+      const element = mode === 'live' ? videoRef.current : demoRef.current
+      const sw = element.videoWidth || element.naturalWidth
+      const sh = element.videoHeight || element.naturalHeight
       let cropW = sw
       let cropH = sw / (3 / 4)
       if (cropH > sh) { cropH = sh; cropW = sh * (3 / 4) }
       if (mode === 'live') { context.translate(canvas.width, 0); context.scale(-1, 1) } // mirror the selfie
-      context.drawImage(source, (sw - cropW) / 2, (sh - cropH) / 2, cropW, cropH, 0, 0, canvas.width, canvas.height)
-
-      const photo = canvas.toDataURL('image/jpeg', 0.85)
-      addCapturedLook(photo)
-      setSnapshot(photo)
-      setTimeout(() => setSnapshot(null), 2600)
-      showToast('Look captured — find it in My Looks')
+      context.drawImage(element, (sw - cropW) / 2, (sh - cropH) / 2, cropW, cropH, 0, 0, canvas.width, canvas.height)
+      finishPhoto(canvas.toDataURL('image/jpeg', 0.85))
     } catch {
       showToast('Could not capture this frame')
     }
@@ -151,8 +179,24 @@ export default function TryOnStudio() {
           <img ref={demoRef} className="t-demo" src={asset('img/model-bare.webp')} alt="Demo model" style={{ display: mode === 'demo' ? 'block' : 'none' }} />
           <div className="scan-frame" aria-hidden="true"><i /><i /><i /><i /><b /></div>
 
+          {showLayer && (
+            <Suspense fallback={null}>
+              <TryOnLayer
+                ref={layerRef}
+                source={source}
+                mirror={mode === 'live'}
+                models={models}
+                makeup={makeup}
+                tune={tune}
+                onFaceChange={setFaceSeen}
+                onFail={() => setTrackerFailed(true)}
+                onModelFail={(id) => setFailedModels((set) => new Set(set).add(id))}
+              />
+            </Suspense>
+          )}
+
           <div className="t-worn">
-            {worn.map((product) => (
+            {stickers.map((product) => (
               <div className="sticker" key={product.id}>
                 <img src={asset(product.image)} alt="" />
                 <span>{product.name}</span>
@@ -167,10 +211,10 @@ export default function TryOnStudio() {
           )}
         </div>
 
-        {status && (
+        {(status || needFace) && (
           <div className="t-status">
-            {status.spinner && <div className="spinner" />}
-            <div>{status.text}</div>
+            {status?.spinner && <div className="spinner" />}
+            <div>{status ? status.text : 'Look straight at the camera'}</div>
           </div>
         )}
 
